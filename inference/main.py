@@ -24,6 +24,8 @@ from fastapi import FastAPI, File, UploadFile, HTTPException
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 
+
+
 # ─────────────────────────────────────────────
 # CONFIGURATION  (unchanged from original)
 # ─────────────────────────────────────────────
@@ -580,6 +582,18 @@ def render_visualization(image_np_rgb, final_detections, seg_model_type):
     buf.seek(0)
     return buf.read()
 
+def _render_seg_mask(mask_np: np.ndarray, image_np_rgb: np.ndarray, alpha: float = 0.45) -> bytes:
+    """Original image blended with a semi-transparent segmentation colour overlay."""
+    h, w = mask_np.shape
+    colour = np.zeros((h, w, 3), dtype=np.uint8)
+    for class_id, meta in SEG_CLASSES.items():
+        colour[mask_np == class_id] = meta['color']
+    blended = cv2.addWeighted(image_np_rgb, 1 - alpha, colour, alpha, 0)
+    buf = io.BytesIO()
+    Image.fromarray(blended).save(buf, format='PNG')
+    buf.seek(0)
+    return buf.read()
+
 # ─────────────────────────────────────────────
 # CORE PIPELINE
 # ─────────────────────────────────────────────
@@ -640,7 +654,7 @@ def run_inference(image_pil: Image.Image, sahi_model, seg_model_wrapper):
     scene_summary = build_scene_summary(seg_mask_np, final_detections, road_stats)
     viz_bytes     = render_visualization(image_np_rgb, final_detections, seg_model_wrapper.model_type)
 
-    return final_detections, scene_summary, viz_bytes
+    return final_detections, scene_summary, viz_bytes, seg_mask_np, image_np_rgb
 
 # ─────────────────────────────────────────────
 # FASTAPI ENDPOINT
@@ -680,15 +694,15 @@ async def infer(file: UploadFile = File(..., description="Satellite image (JPEG 
         raise HTTPException(status_code=400, detail=f"Cannot decode image: {e}")
 
     try:
-        detections, scene_summary, viz_bytes = run_inference(
-            image_pil, _models["sahi"], _models["seg"])
+        detections, scene_summary, viz_bytes, seg_mask_np, image_np_rgb = run_inference(image_pil, _models["sahi"], _models["seg"])
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Inference failed: {e}")
 
     return JSONResponse({
-        "report":     scene_summary,
-        "detections": [_serialise_detection(d) for d in detections if not d.get("discard")],
-        "image_b64":  base64.b64encode(viz_bytes).decode("utf-8"),
+        "report":       scene_summary,
+        "detections":   [_serialise_detection(d) for d in detections if not d.get("discard")],
+        "image_b64":    base64.b64encode(viz_bytes).decode("utf-8"),
+        "seg_mask_b64": base64.b64encode(_render_seg_mask(seg_mask_np, image_np_rgb)).decode("utf-8"),
     })
 
 
